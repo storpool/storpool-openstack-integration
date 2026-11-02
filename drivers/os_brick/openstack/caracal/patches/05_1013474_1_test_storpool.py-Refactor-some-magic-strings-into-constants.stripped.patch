@@ -1,0 +1,66 @@
+From fb043102b7ee19ba0f30c19e55ce69f77b9d2acf Mon Sep 17 00:00:00 2001
+From: Biser Milanov <biser.milanov@storpool.com>
+Date: Thu, 29 Oct 2026 10:57:53 +0200
+Subject: test_storpool.py: Refactor some magic strings into constants
+
+Change-Id: I7963e79ad01e52bf7b682a3efdc679347c4ce517
+Signed-off-by: Biser Milanov <biser.milanov@storpool.com>
+---
+ .../tests/initiator/connectors/test_storpool.py   | 15 ++++++++++-----
+ 1 file changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/os_brick/tests/initiator/connectors/test_storpool.py b/os_brick/tests/initiator/connectors/test_storpool.py
+index 7ea5cd3..b12043d 100644
+--- a/os_brick/tests/initiator/connectors/test_storpool.py
++++ b/os_brick/tests/initiator/connectors/test_storpool.py
+@@ -23,6 +23,10 @@ from os_brick.initiator import storpool_utils
+ from os_brick.tests.initiator import test_connector
+ from os_brick.tests.initiator import test_storpool_utils
+ 
++# Something like fake_constants in Cinder
++FAKE_VOLUME_ID = 'c333f3d3-2a51-4416-bffa-e6090d0b7030'
++FAKE_STORPOOL_GLOBALID = 'OneNiceGlobalId'
++
+ 
+ def volumeNameExt(vid):
+     return 'os--volume-{id}'.format(id=vid)
+@@ -37,7 +41,8 @@ def faulty_api(req):
+             {
+                 'error': {
+                     'name': 'busy',
+-                    'descr': "'os--volume--sp-vol-1' is open at client 19"
++                    'descr': f"'os--volume--{FAKE_VOLUME_ID}' "
++                             "is open at client 19"
+                 }
+             })
+ 
+@@ -64,14 +69,14 @@ class StorPoolConnectorTestCase(test_connector.ConnectorTestCase):
+         super(StorPoolConnectorTestCase, self).setUp()
+ 
+         self.fakeProp = {
+-            'volume': 'sp-vol-1',
++            'volume': FAKE_VOLUME_ID,
+             'client_id': 1,
+             'access_mode': 'rw'
+         }
+         self.fakeDeviceInfo = {
+-            'path': '/dev/storpool/' + 'os--volume-' + 'sp-vol-1'
++            'path': '/dev/storpool/' + 'os--volume-' + FAKE_VOLUME_ID
+         }
+-        self.fakeGlobalId = 'OneNiceGlobalId'
++        self.fakeGlobalId = FAKE_STORPOOL_GLOBALID
+         self.api_calls_retry_max = 10
+         self.fakeConnection = None
+         self.fakeSize = 1024 * 1024 * 1024
+@@ -106,7 +111,7 @@ class StorPoolConnectorTestCase(test_connector.ConnectorTestCase):
+         reassign_wait_expected = {
+             'reassign': [
+                 {
+-                    'volume': 'os--volume-sp-vol-1',
++                    'volume': f"os--volume-{FAKE_VOLUME_ID}",
+                     'rw': ['1']
+                 }
+             ]
+-- 
+2.43.0
+

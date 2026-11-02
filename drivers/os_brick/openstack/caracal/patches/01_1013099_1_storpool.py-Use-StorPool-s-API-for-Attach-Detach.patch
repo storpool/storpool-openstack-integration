@@ -1,4 +1,4 @@
-From f03d3be243db703ebf0644231a08b6466a52ec05 Mon Sep 17 00:00:00 2001
+From 35581ee479cb9cad494d66584674ef90fcf4e3cd Mon Sep 17 00:00:00 2001
 From: Biser Milanov <biser.milanov@storpool.com>
 Date: Tue, 23 May 2023 17:55:09 +0300
 Subject: storpool.py: Use StorPool's API for Attach/Detach

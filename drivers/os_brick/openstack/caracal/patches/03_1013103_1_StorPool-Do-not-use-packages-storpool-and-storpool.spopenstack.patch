@@ -1,4 +1,4 @@
-From eb946fad82dc88aa8c33f85fefd661461cc445f0 Mon Sep 17 00:00:00 2001
+From 70a21ceac4a7b45d3bb18edcf3a0835411418c4e Mon Sep 17 00:00:00 2001
 From: Biser Milanov <biser.milanov@storpool.com>
 Date: Wed, 2 Oct 2024 11:49:30 +0300
 Subject: StorPool: Do not use packages `storpool` and `storpool.spopenstack`
@@ -16,9 +16,11 @@ Signed-off-by: Biser Milanov <biser.milanov@storpool.com>
  os_brick/initiator/storpool_utils.py          | 213 ++++++++++++++++
  .../initiator/connectors/test_storpool.py     | 215 +++++++---------
  .../tests/initiator/test_storpool_utils.py    | 231 ++++++++++++++++++
- 4 files changed, 556 insertions(+), 162 deletions(-)
+ ...-config-code-in-tree-62f41ec44a8a7b7d.yaml |   8 +
+ 5 files changed, 564 insertions(+), 162 deletions(-)
  create mode 100644 os_brick/initiator/storpool_utils.py
  create mode 100644 os_brick/tests/initiator/test_storpool_utils.py
+ create mode 100644 releasenotes/notes/storpool-move-api-and-config-code-in-tree-62f41ec44a8a7b7d.yaml
 
 diff --git a/os_brick/initiator/connectors/storpool.py b/os_brick/initiator/connectors/storpool.py
 index fa57267..f916ea4 100644
@@ -1007,6 +1009,20 @@ index 0000000..c075576
 +
 +            self.assertEqual(self.api.volumes_list(),
 +                             [{'name': 'test-volume'}])
+diff --git a/releasenotes/notes/storpool-move-api-and-config-code-in-tree-62f41ec44a8a7b7d.yaml b/releasenotes/notes/storpool-move-api-and-config-code-in-tree-62f41ec44a8a7b7d.yaml
+new file mode 100644
+index 0000000..9076007
+--- /dev/null
++++ b/releasenotes/notes/storpool-move-api-and-config-code-in-tree-62f41ec44a8a7b7d.yaml
+@@ -0,0 +1,8 @@
++---
++other:
++  - |
++    A new in-tree implementation for communicating with the StorPool API
++    and reading StorPool configuration files.
++
++    The StorPool backend no longer requires the OpenStack nodes to have
++    the Python packages `storpool` and `storpool.spopenstack` installed.
 -- 
 2.43.0
 

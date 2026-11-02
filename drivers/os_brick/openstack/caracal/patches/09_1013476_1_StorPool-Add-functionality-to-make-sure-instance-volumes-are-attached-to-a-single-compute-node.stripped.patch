@@ -1,4 +1,4 @@
-From 7b16abd1b8bcc1329eeb4c882c0171f24d33bb80 Mon Sep 17 00:00:00 2001
+From a179e136e99ccd34d449ce6390c6c3da89e45ee6 Mon Sep 17 00:00:00 2001
 From: Biser Milanov <biser.milanov@storpool.com>
 Date: Thu, 7 Aug 2025 14:07:13 +0300
 Subject: StorPool: Add functionality to make sure instance volumes are
@@ -11,10 +11,10 @@ Signed-off-by: Biser Milanov <biser.milanov@storpool.com>
  1 file changed, 42 insertions(+)
 
 diff --git a/os_brick/initiator/connectors/storpool.py b/os_brick/initiator/connectors/storpool.py
-index 102da14..90179d5 100644
+index 8227869..f2c7be8 100644
 --- a/os_brick/initiator/connectors/storpool.py
 +++ b/os_brick/initiator/connectors/storpool.py
-@@ -403,3 +403,45 @@ class StorPoolConnector(base.BaseLinuxConnector):
+@@ -412,3 +412,45 @@ class StorPoolConnector(base.BaseLinuxConnector):
              size = utils.get_device_size(self, path)
              LOG.debug('Last attempt: local size %(size)d', {'size': size})
              return size

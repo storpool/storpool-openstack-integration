@@ -1,4 +1,4 @@
-From 9752a8d66b25b1527f37c0cca453babc768a29bc Mon Sep 17 00:00:00 2001
+From e3d5d9d806fa4c2521a0cee08e1c7635a6431515 Mon Sep 17 00:00:00 2001
 From: Biser Milanov <biser.milanov@storpool.com>
 Date: Mon, 21 Jul 2025 18:24:25 +0300
 Subject: StorPool: Add the AttachmentsList API

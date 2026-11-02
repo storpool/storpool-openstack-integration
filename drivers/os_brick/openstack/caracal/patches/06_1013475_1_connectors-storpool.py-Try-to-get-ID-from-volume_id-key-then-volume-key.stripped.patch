@@ -1,0 +1,261 @@
+From caaa2aa0b34d2a885c8237f7a885a03990035810 Mon Sep 17 00:00:00 2001
+From: Biser Milanov <biser.milanov@storpool.com>
+Date: Wed, 28 Oct 2026 16:51:53 +0200
+Subject: connectors/storpool.py: Try to get ID from 'volume_id' key, then
+ 'volume' key
+
+In many cases the 'volume' key in connection_properties can be used to
+figure out the StorPool volume that os-brick needs to work on.
+
+In some cases though the volume key does not contain the needed ID. For
+example, when migrating a volume attached to a running instance between
+storage pools on the same backend, after Nova performs a volume swap,
+Cinder assigns the ID of the old volume to the new volume and the ID of
+the new volume gets discarded. However, the 'volume' key in the
+attachment info stores this new ID that points to a now nonexistent
+volume. Consecutive migration, hard reboot, stop/start, detach, and
+extend on the volume fails because volume operations try to lookup a
+volume that does not exist.
+
+Ideally only volume_id should be used, but a follow-up change is
+required to also populate the volume_id in connection_properties from
+Cinder. For now, try using 'volume_id' and if there is none, use
+'volume'.
+
+The root cause analysis and release note wording was done with
+Claude Code; the fix and test were written manually.
+
+Assisted-By: Claude Code (Claude Fable 5.1)
+Change-Id: I6b89558cc147734262770a641e948f8903982eaa
+Signed-off-by: Biser Milanov <biser.milanov@storpool.com>
+---
+ os_brick/initiator/connectors/storpool.py     | 25 +++++---
+ .../initiator/connectors/test_storpool.py     | 61 ++++++++++++++++---
+ 2 files changed, 68 insertions(+), 18 deletions(-)
+
+diff --git a/os_brick/initiator/connectors/storpool.py b/os_brick/initiator/connectors/storpool.py
+index f916ea4..faf4a4d 100644
+--- a/os_brick/initiator/connectors/storpool.py
++++ b/os_brick/initiator/connectors/storpool.py
+@@ -99,6 +99,13 @@ class StorPoolConnector(base.BaseLinuxConnector):
+                 else:
+                     raise
+ 
++    @staticmethod
++    def _get_volume_id(connection_properties):
++        volume_id = connection_properties.get('volume_id', None)
++        if volume_id is None:
++            volume_id = connection_properties.get('volume', None)
++        return volume_id
++
+     @staticmethod
+     def get_connector_properties(root_helper, *args, **kwargs):
+         """The StorPool connector properties."""
+@@ -111,7 +118,8 @@ class StorPoolConnector(base.BaseLinuxConnector):
+         :param connection_properties: The dictionary that describes all
+                                       of the target volume attributes;
+                                       it needs to contain the StorPool
+-                                      'client_id' and the common 'volume' and
++                                      'client_id' and the common
++                                      'volume'/'volume_id' and
+                                       'access_mode' values.
+         :type connection_properties: dict
+         :returns: dict
+@@ -120,7 +128,7 @@ class StorPoolConnector(base.BaseLinuxConnector):
+         if client_id is None:
+             raise exception.BrickException(
+                 'Invalid StorPool connection data, no client ID specified.')
+-        volume_id = connection_properties.get('volume', None)
++        volume_id = StorPoolConnector._get_volume_id(connection_properties)
+         if volume_id is None:
+             raise exception.BrickException(
+                 'Invalid StorPool connection data, no volume ID specified.')
+@@ -166,8 +174,8 @@ class StorPoolConnector(base.BaseLinuxConnector):
+         :param connection_properties: The dictionary that describes all
+                                       of the target volume attributes;
+                                       it needs to contain the StorPool
+-                                      'client_id' and the common 'volume'
+-                                      values.
++                                      'client_id' and the common
++                                      'volume'/'volume_id' values.
+         :type connection_properties: dict
+         :param device_info: historical difference, but same as connection_props
+         :type device_info: dict
+@@ -221,11 +229,12 @@ class StorPoolConnector(base.BaseLinuxConnector):
+ 
+         :param connection_properties: The dictionary that describes all
+                                       of the target volume attributes;
+-                                      it needs to contain 'volume' and
+-                                      'device_path' values.
++                                      it needs to contain
++                                      'volume'/'volume_id' and 'device_path'
++                                      values.
+         :type connection_properties: dict
+         """
+-        volume_id = connection_properties.get('volume', None)
++        volume_id = StorPoolConnector._get_volume_id(connection_properties)
+         if volume_id is None:
+             raise exception.BrickException(
+                 'Invalid StorPool connection data, no volume ID specified.')
+@@ -296,7 +305,7 @@ class StorPoolConnector(base.BaseLinuxConnector):
+         # should have picked up the change already, so it is enough to query
+         # the actual disk device to see if its size is correct.
+         #
+-        volume_id = connection_properties.get('volume', None)
++        volume_id = StorPoolConnector._get_volume_id(connection_properties)
+         if volume_id is None:
+             raise exception.BrickException(
+                 'Invalid StorPool connection data, no volume ID specified.')
+diff --git a/os_brick/tests/initiator/connectors/test_storpool.py b/os_brick/tests/initiator/connectors/test_storpool.py
+index b12043d..ad38146 100644
+--- a/os_brick/tests/initiator/connectors/test_storpool.py
++++ b/os_brick/tests/initiator/connectors/test_storpool.py
+@@ -25,6 +25,7 @@ from os_brick.tests.initiator import test_storpool_utils
+ 
+ # Something like fake_constants in Cinder
+ FAKE_VOLUME_ID = 'c333f3d3-2a51-4416-bffa-e6090d0b7030'
++FAKE_VOLUME_ID_2 = '1fa48dad-edc1-4eae-97fd-5c99d2c87767'
+ FAKE_STORPOOL_GLOBALID = 'OneNiceGlobalId'
+ 
+ 
+@@ -59,7 +60,7 @@ class StorPoolConnectorTestCase(test_connector.ConnectorTestCase):
+             self.assertEqual(len(cmd), 3)
+             self.assertEqual(cmd[1], '--getsize64')
+             self.assertEqual(cmd[2], '/dev/storpool/' +
+-                             self.volumeName(self.fakeProp['volume']))
++                             self.volumeName(self.fakeProp[self.vol_key]))
+             return (str(self.get_fake_size()) + '\n', None)
+         raise Exception("Unrecognized command passed to " +
+                         type(self).__name__ + ".execute(): " +
+@@ -70,12 +71,14 @@ class StorPoolConnectorTestCase(test_connector.ConnectorTestCase):
+ 
+         self.fakeProp = {
+             'volume': FAKE_VOLUME_ID,
++            'volume_id': FAKE_VOLUME_ID,
+             'client_id': 1,
+             'access_mode': 'rw'
+         }
+         self.fakeDeviceInfo = {
+             'path': '/dev/storpool/' + 'os--volume-' + FAKE_VOLUME_ID
+         }
++        self.vol_key = 'volume'
+         self.fakeGlobalId = FAKE_STORPOOL_GLOBALID
+         self.api_calls_retry_max = 10
+         self.fakeConnection = None
+@@ -102,8 +105,8 @@ class StorPoolConnectorTestCase(test_connector.ConnectorTestCase):
+             self.assertRaises(exception.BrickException,
+                               connector.StorPoolConnector, "")
+ 
+-    def test_connect_volume(self):
+-        volume_name = volumeNameExt(self.fakeProp['volume'])
++    def _test_connect_volume(self, volume_key, expected_volume_id):
++        volume_name = volumeNameExt(self.fakeProp[volume_key])
+         api = mock.MagicMock(spec=['volumes_reassign_wait', 'volume_get_info'])
+         api.volumes_reassign_wait = mock.MagicMock(spec=['__call__'])
+         api.volume_get_info = mock.Mock(
+@@ -111,7 +114,7 @@ class StorPoolConnectorTestCase(test_connector.ConnectorTestCase):
+         reassign_wait_expected = {
+             'reassign': [
+                 {
+-                    'volume': f"os--volume-{FAKE_VOLUME_ID}",
++                    'volume': f"os--volume-{expected_volume_id}",
+                     'rw': ['1']
+                 }
+             ]
+@@ -136,12 +139,27 @@ class StorPoolConnectorTestCase(test_connector.ConnectorTestCase):
+             self.assertEqual(len(paths), 1)
+             self.assertEqual(paths[0],
+                              "/dev/storpool/" +
+-                             self.volumeName(self.fakeProp['volume']))
++                             self.volumeName(self.fakeProp[volume_key]))
+             self.fakeConnection = conn
+ 
++    def test_connect_volume_with_volume(self):
++        del self.fakeProp['volume_id']
++        self._test_connect_volume('volume', FAKE_VOLUME_ID)
++
++    def test_connect_volume_with_volume_id(self):
++        del self.fakeProp['volume']
++        self._test_connect_volume('volume_id', FAKE_VOLUME_ID)
++
++    def test_connect_volume_with_volume_and_volume_id_same(self):
++        self._test_connect_volume('volume_id', FAKE_VOLUME_ID)
++
++    def test_connect_volume_with_volume_and_volume_id_mismatched(self):
++        self.fakeProp['volume_id'] = FAKE_VOLUME_ID_2
++        self._test_connect_volume('volume_id', FAKE_VOLUME_ID_2)
++
+     def test_disconnect_volume(self):
+         if self.fakeConnection is None:
+-            self.test_connect_volume()
++            self._test_connect_volume('volume_id', FAKE_VOLUME_ID)
+ 
+         api = mock.MagicMock(spec=['volumes_reassign_wait'])
+         api.volumesReassignWait = mock.MagicMock(spec=['__call__'])
+@@ -202,7 +220,7 @@ class StorPoolConnectorTestCase(test_connector.ConnectorTestCase):
+         api.volume_get_info = mock.MagicMock(spec=['__call__'])
+ 
+         with mock.patch.object(self.connector, attribute='_sp_api', new=api):
+-            for key in ['volume', 'client_id', 'access_mode']:
++            for key in ['client_id', 'access_mode']:
+                 fake_prop = copy.deepcopy(self.fakeProp)
+                 del fake_prop[key]
+                 self.assertRaises(exception.BrickException,
+@@ -220,6 +238,12 @@ class StorPoolConnectorTestCase(test_connector.ConnectorTestCase):
+                               self.connector.disconnect_volume, self.fakeProp,
+                               fake_device_info)
+ 
++            fake_prop = copy.deepcopy(self.fakeProp)
++            del fake_prop['volume']
++            del fake_prop['volume_id']
++            self.assertRaises(exception.BrickException,
++                              self.connector.connect_volume, fake_prop)
++
+     def test_sp_ourid_exceptions(self):
+         """Raise exceptions on missing SP_OURID"""
+         conf_no_sp_ourid = copy.deepcopy(test_storpool_utils.SP_CONF)
+@@ -309,9 +333,9 @@ class StorPoolConnectorTestCase(test_connector.ConnectorTestCase):
+             rwd['reassign'][0]['force'] = True
+             self.assertEqual(faulty_api.real_fn.mock_calls[-1], mock.call(rwd))
+ 
+-    def test_extend_volume(self):
++    def _test_extend_volume(self, volume_key, expected_volume_id):
+         if self.fakeConnection is None:
+-            self.test_connect_volume()
++            self._test_connect_volume(volume_key, expected_volume_id)
+ 
+         self.fakeSize += 1024 * 1024 * 1024
+ 
+@@ -320,7 +344,7 @@ class StorPoolConnectorTestCase(test_connector.ConnectorTestCase):
+         vdata_list = [[{'size': self.fakeSize}]]
+ 
+         def fake_volume_list(name):
+-            self.assertEqual(name, volumeNameExt(self.fakeProp['volume']))
++            self.assertEqual(name, volumeNameExt(self.fakeProp[volume_key]))
+             return vdata_list.pop()
+ 
+         api = mock.MagicMock(spec=['volume'])
+@@ -345,3 +369,20 @@ class StorPoolConnectorTestCase(test_connector.ConnectorTestCase):
+             self.assertEqual(fake_sleep.call_count, 2)
+ 
+         self.assertEqual(newSize, self.fakeSize)
++
++    def test_extend_volume_with_volume(self):
++        del self.fakeProp['volume_id']
++        self._test_extend_volume('volume', FAKE_VOLUME_ID)
++
++    def test_extend_volume_with_volume_id(self):
++        self.vol_key = 'volume_id'
++        del self.fakeProp['volume']
++        self._test_extend_volume('volume_id', FAKE_VOLUME_ID)
++
++    def test_extend_volume_with_volume_and_volume_id_same(self):
++        self._test_extend_volume('volume_id', FAKE_VOLUME_ID)
++
++    def test_extend_volume_with_volume_and_volume_id_mismatched(self):
++        self.vol_key = 'volume_id'
++        self.fakeProp['volume_id'] = FAKE_VOLUME_ID_2
++        self._test_extend_volume('volume_id', FAKE_VOLUME_ID_2)
+-- 
+2.43.0
+

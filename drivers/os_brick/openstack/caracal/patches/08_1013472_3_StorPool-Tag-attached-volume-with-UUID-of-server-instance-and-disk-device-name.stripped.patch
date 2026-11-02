@@ -1,4 +1,4 @@
-From e915c74aac14f9376a39d914246eea2462082a70 Mon Sep 17 00:00:00 2001
+From 175ef5a5d7bb50628ac0f2db31303c68aa920971 Mon Sep 17 00:00:00 2001
 From: Biser Milanov <biser.milanov@storpool.com>
 Date: Mon, 21 Jul 2025 18:24:30 +0300
 Subject: StorPool: Tag attached volume with UUID of server instance and disk
@@ -7,11 +7,12 @@ Subject: StorPool: Tag attached volume with UUID of server instance and disk
 Change-Id: I1fb79b7837f35d1a2e58faae863080f051d0f652
 Signed-off-by: Biser Milanov <biser.milanov@storpool.com>
 ---
- os_brick/initiator/connectors/storpool.py | 82 +++++++++++++++++++++++
- 1 file changed, 82 insertions(+)
+ os_brick/initiator/connectors/storpool.py     | 82 +++++++++++++++++++
+ .../initiator/connectors/test_storpool.py     | 21 ++++-
+ 2 files changed, 100 insertions(+), 3 deletions(-)
 
 diff --git a/os_brick/initiator/connectors/storpool.py b/os_brick/initiator/connectors/storpool.py
-index f916ea4..102da14 100644
+index faf4a4d..8227869 100644
 --- a/os_brick/initiator/connectors/storpool.py
 +++ b/os_brick/initiator/connectors/storpool.py
 @@ -24,6 +24,8 @@ from os_brick.initiator.connectors import base
@@ -23,7 +24,7 @@ index f916ea4..102da14 100644
  LOG = logging.getLogger(__name__)
  
  DEV_STORPOOL = pathlib.Path('/dev/storpool')
-@@ -152,6 +154,11 @@ class StorPoolConnector(base.BaseLinuxConnector):
+@@ -160,6 +162,11 @@ class StorPoolConnector(base.BaseLinuxConnector):
                  'Communication with the StorPool API '
                  'failed: %s' % (exc)) from exc
  
@@ -35,18 +36,18 @@ index f916ea4..102da14 100644
          return {'type': 'block',
                  'path': str(DEV_STORPOOL_BYID) + '/' + sp_global_id}
  
-@@ -187,6 +194,10 @@ class StorPoolConnector(base.BaseLinuxConnector):
+@@ -195,6 +202,10 @@ class StorPoolConnector(base.BaseLinuxConnector):
          if client_id is None:
              raise exception.BrickException(
                  'Invalid StorPool connection data, no client ID specified.')
-+        volume_id = connection_properties.get('volume', None)
++        volume_id = StorPoolConnector._get_volume_id(connection_properties)
 +        if volume_id is None:
 +            raise exception.BrickException(
 +                'Invalid StorPool connection data, no volume ID specified.')
          device_path = connection_properties.get('device_path', None)
          if device_path is None:
              LOG.debug('connection_properties is missing "device_path",'
-@@ -209,6 +220,11 @@ class StorPoolConnector(base.BaseLinuxConnector):
+@@ -217,6 +228,11 @@ class StorPoolConnector(base.BaseLinuxConnector):
                  'Communication with the StorPool API '
                  'failed: %s' % (exc)) from exc
  
@@ -58,7 +59,7 @@ index f916ea4..102da14 100644
      def get_search_path(self):
          return '/dev/storpool'
  
-@@ -269,6 +285,72 @@ class StorPoolConnector(base.BaseLinuxConnector):
+@@ -278,6 +294,72 @@ class StorPoolConnector(base.BaseLinuxConnector):
                      names.append(entry[prefixlen:])
          return names
  
@@ -89,7 +90,7 @@ index f916ea4..102da14 100644
 +
 +        if device_name is None:
 +            LOG.warning('Device name not provided; will not tag the volume'
-+                        ' %(volume) with a device', {'volume', volume_uuid})
++                        ' %(volume)s with a device', {'volume': volume_uuid})
 +        else:
 +            volume['tags'][ATTACHMENT_TAG] = pathlib.Path(device_name).name
 +
@@ -131,6 +132,64 @@ index f916ea4..102da14 100644
      def _get_device_size(self, device):
          """Get the size in bytes of a volume."""
          (out, _err) = self._execute('blockdev', '--getsize64',
+diff --git a/os_brick/tests/initiator/connectors/test_storpool.py b/os_brick/tests/initiator/connectors/test_storpool.py
+index ad38146..3a8d4e8 100644
+--- a/os_brick/tests/initiator/connectors/test_storpool.py
++++ b/os_brick/tests/initiator/connectors/test_storpool.py
+@@ -26,6 +26,7 @@ from os_brick.tests.initiator import test_storpool_utils
+ # Something like fake_constants in Cinder
+ FAKE_VOLUME_ID = 'c333f3d3-2a51-4416-bffa-e6090d0b7030'
+ FAKE_VOLUME_ID_2 = '1fa48dad-edc1-4eae-97fd-5c99d2c87767'
++FAKE_INSTANCE_ID = '796f44d0-7ad9-4ad1-bd64-6ea57ed6c0f5'
+ FAKE_STORPOOL_GLOBALID = 'OneNiceGlobalId'
+ 
+ 
+@@ -107,8 +108,11 @@ class StorPoolConnectorTestCase(test_connector.ConnectorTestCase):
+ 
+     def _test_connect_volume(self, volume_key, expected_volume_id):
+         volume_name = volumeNameExt(self.fakeProp[volume_key])
+-        api = mock.MagicMock(spec=['volumes_reassign_wait', 'volume_get_info'])
++        api = mock.MagicMock(spec=['volumes_reassign_wait', 'volume_get_info',
++                                   'volume', 'volume_update'])
+         api.volumes_reassign_wait = mock.MagicMock(spec=['__call__'])
++        api.volume = mock.MagicMock(spec=['__call__'])
++        api.volume_update = mock.MagicMock(spec=['__call__'])
+         api.volume_get_info = mock.Mock(
+             return_value={"globalId": self.fakeGlobalId})
+         reassign_wait_expected = {
+@@ -157,12 +161,15 @@ class StorPoolConnectorTestCase(test_connector.ConnectorTestCase):
+         self.fakeProp['volume_id'] = FAKE_VOLUME_ID_2
+         self._test_connect_volume('volume_id', FAKE_VOLUME_ID_2)
+ 
+-    def test_disconnect_volume(self):
++    def _test_disconnect_volume(self):
+         if self.fakeConnection is None:
+             self._test_connect_volume('volume_id', FAKE_VOLUME_ID)
+ 
+-        api = mock.MagicMock(spec=['volumes_reassign_wait'])
++        api = mock.MagicMock(spec=['volumes_reassign_wait', 'volume',
++                                   'attachments_list'])
+         api.volumesReassignWait = mock.MagicMock(spec=['__call__'])
++        api.volume = mock.MagicMock(spec=['__call__'])
++        api.attachments_list = mock.MagicMock(spec=['__call__'])
+ 
+         with mock.patch.object(self.connector, attribute='_sp_api', new=api):
+             self.connector.disconnect_volume(self.fakeProp,
+@@ -213,6 +220,14 @@ class StorPoolConnectorTestCase(test_connector.ConnectorTestCase):
+                               self.connector.disconnect_volume, self.fakeProp,
+                               None)
+ 
++    def test_disconnect_volume(self):
++        self._test_disconnect_volume()
++
++    def test_disconnect_volume_with_instance(self):
++        self.fakeProp['instance'] = FAKE_INSTANCE_ID
++        self.fakeProp['device_name'] = '/dev/sda'
++        self._test_disconnect_volume()
++
+     def test_connect_exceptions(self):
+         """Raise exceptions on missing connection information"""
+         api = mock.MagicMock(spec=['volumes_reassign_wait', 'volume_get_info'])
 -- 
 2.43.0
 
