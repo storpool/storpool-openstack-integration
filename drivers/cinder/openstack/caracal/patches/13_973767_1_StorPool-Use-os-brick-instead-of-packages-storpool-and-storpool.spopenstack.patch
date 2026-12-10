@@ -598,7 +598,7 @@ index a8200a7f1..2dc7bb6be 100644
 -                upd = sptypes.VolumeUpdateDesc(**update)
 -                self._attach.api().volumeUpdate(name, upd)
 -            except spapi.ApiError as e:
-+                self._sp_api.volume_update(name, **update)
++                self._sp_api.volume_update(name, update)
 +            except storpool_utils.StorPoolAPIError as e:
                  raise self._backendException(e)
  
