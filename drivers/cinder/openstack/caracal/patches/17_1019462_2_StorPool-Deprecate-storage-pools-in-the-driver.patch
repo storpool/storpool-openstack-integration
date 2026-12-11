@@ -1,0 +1,377 @@
+From f95aaea251380b1c484401d9d4485a0bf36988e9 Mon Sep 17 00:00:00 2001
+From: Biser Milanov <biser.milanov@storpool.com>
+Date: Fri, 13 Nov 2026 17:29:13 +0200
+Subject: StorPool: Deprecate storage pools in the driver
+
+Storage pools in OpenStack do not offer any benefits when working with
+StorPool. It also complicates migration decisions because generic Cinder
+code also checks if migrations between pools is possible, whereas this
+can be left to the StorPool driver (and this is a no-op: volumes can be
+moved to any template)
+
+This change marks the current storage-pool-per-StorPool-template
+organization for deprecation and offers a new,
+one-default-storage-pool-for-entire-backend.
+
+Reported statistics do not change: currently each storage pool reports
+the total and free capacity of the entire StorPool cluster. With this
+change the same will be reported but from the single storage pool called
+<volume_backend_name> or 'storpool' if volume_backend_name is not
+specified.
+
+The new storage pool behaviour can be enabled with the new
+`storpool_single_storage_pool_mode` option (disabled by default) after
+the OpenStack setup has been migrated as described in the upgrade note.
+
+The single-pool design and the manual migration procedure in the
+release note, including its SQL statements, were worked out with an AI
+assistant. The assistant wrote _get_storpool_backends() in
+cinder/cmd/status.py and the _backend_name() helper refactor in
+cinder/volume/drivers/storpool.py. In do_setup(), the queries that
+select the rows and the update of the image volume cache entries
+follow its proposals. The rest of the code was written by the author.
+
+Assisted-By: Claude Code (Claude Fable 5.2)
+Change-Id: I16ebc5f6232e68113159d87a96cb3af84045913d
+Signed-off-by: Biser Milanov <biser.milanov@storpool.com>
+---
+ cinder/cmd/status.py                          | 39 ++++++++
+ .../unit/volume/drivers/test_storpool.py      |  1 +
+ cinder/volume/drivers/storpool.py             | 89 ++++++++++++++++-
+ ...recate-storage-pools-91f72fb0353dce40.yaml | 96 +++++++++++++++++++
+ 4 files changed, 221 insertions(+), 4 deletions(-)
+ create mode 100644 releasenotes/notes/storpool-deprecate-storage-pools-91f72fb0353dce40.yaml
+
+diff --git a/cinder/cmd/status.py b/cinder/cmd/status.py
+index 67c85bae49..37b6e81b79 100644
+--- a/cinder/cmd/status.py
++++ b/cinder/cmd/status.py
+@@ -30,6 +30,8 @@ from cinder import objects
+ from cinder.policy import DEFAULT_POLICY_FILENAME
+ # Need to import service to load config
+ from cinder import service  # noqa
++from cinder.volume import configuration
++from cinder.volume.drivers import storpool
+ # We must first register Cinder's objects. Otherwise
+ # we cannot import the volume manager.
+ objects.register_all()
+@@ -265,6 +267,40 @@ class Checks(uc.UpgradeCommands):
+                 'migrations.')
+         return uc.Result(SUCCESS)
+ 
++    def _get_storpool_backends(self):
++        storpool_backends = []
++        if CONF.enabled_backends:
++            for backend in CONF.enabled_backends:
++                CONF.register_opts(
++                    volume_manager.volume_backend_opts, group=backend)
++                if (CONF[backend]['volume_driver'] ==
++                        'cinder.volume.drivers.storpool.StorPoolDriver'):
++                    storpool_backends.append(configuration.Configuration(
++                        storpool.storpool_opts, config_group=backend))
++
++        return storpool_backends
++
++    def _check_storpool_backend_runs_in_storage_pool_per_template_mode(self):
++        backends_in_legacy_mode = []
++        for backend in self._get_storpool_backends():
++            if not backend.storpool_single_storage_pool_mode:
++                backends_in_legacy_mode.append(backend)
++
++        if backends_in_legacy_mode:
++            backend_names = " ".join(
++                b.config_group for b in backends_in_legacy_mode)
++            return uc.Result(
++                WARNING,
++                "Some StorPool backends run in the old-style "
++                "storage-pool-per-template mode. Please set "
++                "storpool_single_storage_pool_mode for these backends to "
++                "True; this change is a one-way migration. See the release "
++                "notes for more information. The affected backends: "
++                + backend_names
++            )
++
++        return uc.Result(SUCCESS)
++
+     _upgrade_checks = (
+         # added in Stein
+         ('Backup Driver Path', _check_backup_module),
+@@ -277,6 +313,9 @@ class Checks(uc.UpgradeCommands):
+         ('Attachment specs', _check_attachment_specs),
+         # added in Wallaby
+         ('Use of Nested Quota Driver', _check_nested_quota),
++        # added in 2027.1 Indri
++        ('StorPool Storage Pool Mode',
++         _check_storpool_backend_runs_in_storage_pool_per_template_mode),
+     )
+ 
+ 
+diff --git a/cinder/tests/unit/volume/drivers/test_storpool.py b/cinder/tests/unit/volume/drivers/test_storpool.py
+index 6d39677aae..c6ab0794c1 100644
+--- a/cinder/tests/unit/volume/drivers/test_storpool.py
++++ b/cinder/tests/unit/volume/drivers/test_storpool.py
+@@ -202,6 +202,7 @@ class StorPoolTestCase(test.TestCase):
+         self.cfg.volume_backend_name = 'storpool_test'
+         self.cfg.storpool_template = DEFAULT_STORPOOL_TEMPLATE
+         self.cfg.storpool_replication = 3
++        self.cfg.storpool_single_storage_pool_mode = False
+ 
+         mock_exec = mock.Mock()
+         mock_exec.return_value = ('', '')
+diff --git a/cinder/volume/drivers/storpool.py b/cinder/volume/drivers/storpool.py
+index 77e39d4030..7918f73e69 100644
+--- a/cinder/volume/drivers/storpool.py
++++ b/cinder/volume/drivers/storpool.py
+@@ -20,9 +20,11 @@ import platform
+ from os_brick.initiator import storpool_utils
+ from oslo_config import cfg
+ from oslo_log import log as logging
++from oslo_log import versionutils
+ from oslo_utils import units
+ 
+ from cinder.common import constants
++from cinder.db.sqlalchemy import models
+ from cinder import exception
+ from cinder.i18n import _
+ from cinder import interface
+@@ -42,6 +44,15 @@ storpool_opts = [
+                help='The default StorPool chain replication value.  '
+                     'Used for calculating the apparent free space reported in '
+                     'the stats.'),
++    cfg.BoolOpt('storpool_single_storage_pool_mode',
++                default=False,
++                help='See upgrade notes. Run in the new, single-storage-pool '
++                     'mode. Old '
++                     '<host>@<backend>#template_<name> storage '
++                     'pools are replaced with a single '
++                     '<host>@<backend>#<volume_backend_name or "storpool">. '
++                     'This change is a one-way migration. See the release '
++                     'notes for more information.'),
+ ]
+ 
+ CONF = cfg.CONF
+@@ -88,9 +99,10 @@ class StorPoolDriver(driver.VolumeDriver):
+                   `storpool.spopenstack`
+         2.2.0   - Do not use the option 'storpool_replication' when creating or
+                   retyping volumes.
++        2.3.0   - Deprecate storage pools
+     """
+ 
+-    VERSION = '2.2.0'
++    VERSION = '2.3.0'
+     CI_WIKI_NAME = 'StorPool_distributed_storage_CI'
+ 
+     def __init__(self, *args, **kwargs):
+@@ -109,6 +121,9 @@ class StorPoolDriver(driver.VolumeDriver):
+     def _backendException(self, e):
+         return exception.VolumeBackendAPIException(data=str(e))
+ 
++    def _backend_name(self):
++        return self.configuration.volume_backend_name or 'storpool'
++
+     def _template_from_volume(self, volume):
+         default = self.configuration.storpool_template
+         vtype = volume['volume_type']
+@@ -119,6 +134,8 @@ class StorPoolDriver(driver.VolumeDriver):
+         return default
+ 
+     def get_pool(self, volume):
++        if self.configuration.storpool_single_storage_pool_mode:
++            return None
+         template = self._template_from_volume(volume)
+         if template is None:
+             return 'default'
+@@ -297,10 +314,9 @@ class StorPoolDriver(driver.VolumeDriver):
+                        storpool_template=t['name']
+                        ) for t in templates]
+ 
+-        self._stats = {
++        stats = {
+             # Basic driver properties
+-            'volume_backend_name': self.configuration.safe_get(
+-                'volume_backend_name') or 'storpool',
++            'volume_backend_name': self._backend_name(),
+             'vendor_name': 'StorPool',
+             'driver_version': self.VERSION,
+             'storage_protocol': constants.STORPOOL,
+@@ -311,6 +327,16 @@ class StorPoolDriver(driver.VolumeDriver):
+             'pools': pools
+         }
+ 
++        if self.configuration.storpool_single_storage_pool_mode:
++            pool = stats['pools'][0]
++            pool['pool_name'] = self._backend_name()
++            pool['storpool_template'] = pool.get('storpool_template', [])
++            for template in templates:
++                pool['storpool_template'].append(template['name'])
++            stats['pools'] = [pool]
++
++        self._stats = stats
++
+     def extend_volume(self, volume, new_size):
+         size = int(new_size) * units.Gi
+         name = storpool_utils.os_to_sp_volume_name(
+@@ -435,3 +461,58 @@ class StorPoolDriver(driver.VolumeDriver):
+                        'snap_id': snapshot['id'],
+                        'err': e})
+             raise self._backendException(e)
++
++    def do_setup(self, context):
++        backend = self.configuration.config_group
++        new_host = f"{self.host}#{self._backend_name()}"
++        has_new_pools = False
++
++        volumes_model_update = []
++        for volume in self.db.volume_get_all_by_host(context, self.host):
++            if volume.host != new_host:
++                volumes_model_update.append(
++                    {'id': volume.id, 'host': new_host})
++            else:
++                has_new_pools = True
++
++        groups_model_update = []
++        for grp in self.db.group_get_all(context, filters={'host': self.host}):
++            if grp.host != new_host:
++                groups_model_update.append({'id': grp.id, 'host': new_host})
++            else:
++                has_new_pools = True
++
++        old_hosts = {}
++        for ivc in self.db.image_volume_cache_get_all(context):
++            if (ivc.host == self.host or
++                    ivc.host.startswith(self.host + '#')):
++                if ivc.host != new_host:
++                    old_hosts[ivc.host] = ""
++                else:
++                    has_new_pools = True
++
++        if not self.configuration.storpool_single_storage_pool_mode:
++            if has_new_pools:
++                raise exception.VolumeDriverException(
++                    "Reverting to the old-style storage-pool-per-template "
++                    "mode is not permitted. Please set this backend's "
++                    "storpool_single_storage_pool_mode to True.")
++            else:
++                msg = (f"Backend {backend} is running in the old-style "
++                       "storage-pool-per-template mode which is deprecated. "
++                       "Please set this backend's "
++                       "storpool_single_storage_pool_mode to True; this "
++                       "change is a one-way migration. See the release "
++                       "notes for more information.")
++                versionutils.report_deprecated_feature(LOG, msg)
++                return
++
++        self.db.volumes_update(context, volumes_model_update)
++        for group in groups_model_update:
++            self.db.group_update(context, group['id'], {'host': group['host']})
++        self.db.conditional_update(
++            context,
++            models.ImageVolumeCacheEntry,
++            {'host': new_host},
++            {'host': list(old_hosts)},
++            include_deleted="yes")
+diff --git a/releasenotes/notes/storpool-deprecate-storage-pools-91f72fb0353dce40.yaml b/releasenotes/notes/storpool-deprecate-storage-pools-91f72fb0353dce40.yaml
+new file mode 100644
+index 0000000000..912393c4c0
+--- /dev/null
++++ b/releasenotes/notes/storpool-deprecate-storage-pools-91f72fb0353dce40.yaml
+@@ -0,0 +1,96 @@
++---
++deprecations:
++  - |
++    StorPool driver: Storage pools are deprecated. Users can migrate to
++    the new, single-storage-pool mode from this release.
++
++    **How to migrate**
++
++    In the following examples, <backend> should be the section name in
++    cinder.conf that describes the StorPool backend.
++    <volume_backend_name> is the value from that same section, or
++    'storpool' if the option is not set there.
++
++    If no image volume caching is enabled and no volume groups are used,
++    the migration procedure can be simplified down to:
++
++    1. Set ``storpool_single_storage_pool_mode`` option to true in cinder.conf
++    2. Stop the cinder-volume service
++    3. Run:
++
++    .. code-block:: console
++
++          cinder-manage volume update_host \
++            --currenthost "<host>@<backend>" \
++            --newhost     "<host>@<backend>#<volume_backend_name>"
++
++    4. Start the cinder-volume service
++
++    If image volume caching is enabled, if re-caching the images is
++    acceptable, the volumes that store cached images can be deleted.
++    Otherwise, to update the host attribute of these volumes, after the
++    cinder-manage command above, execute the following in Cinder's
++    database:
++
++    .. code-block:: sql
++
++          SET @backend = '<host>@<backend>';
++          SET @pool    = '<volume_backend_name>';
++
++          UPDATE image_volume_cache_entries
++          SET    host = CONCAT(SUBSTRING_INDEX(host, '#', 1), '#', @pool)
++          WHERE  host = @backend OR host LIKE CONCAT(@backend, '#%');
++
++    If volume groups are used, after the cinder-manage command above,
++    execute the following in Cinder's database:
++
++    .. code-block:: sql
++
++          SET @backend = '<host>@<backend>';
++          SET @pool    = '<volume_backend_name>';
++
++          UPDATE `groups`
++          SET    host       = CONCAT(SUBSTRING_INDEX(host, '#', 1), '#', @pool),
++                 updated_at = UTC_TIMESTAMP()
++          WHERE  deleted = 0
++            AND  (host = @backend OR host LIKE CONCAT(@backend, '#%'));
++
++    All modifications can be done with a single SQL script as shown
++    below, omitting an extra run of ``cinder-manage``:
++
++    1. Set ``storpool_single_storage_pool_mode`` option to true in cinder.conf
++    2. Stop the cinder-volume service
++    3. Run the following in Cinder's database:
++
++    .. code-block:: sql
++
++          SET @backend = '<host>@<backend>';
++          SET @pool    = '<volume_backend_name>';
++
++          START TRANSACTION;
++
++          UPDATE volumes
++          SET    host       = CONCAT(SUBSTRING_INDEX(host, '#', 1), '#', @pool),
++                updated_at = UTC_TIMESTAMP()
++          WHERE  deleted = 0
++            AND  (host = @backend OR host LIKE CONCAT(@backend, '#%'));
++
++          UPDATE `groups`
++          SET    host       = CONCAT(SUBSTRING_INDEX(host, '#', 1), '#', @pool),
++                updated_at = UTC_TIMESTAMP()
++          WHERE  deleted = 0
++            AND  (host = @backend OR host LIKE CONCAT(@backend, '#%'));
++
++          UPDATE consistencygroups
++          SET    host       = CONCAT(SUBSTRING_INDEX(host, '#', 1), '#', @pool),
++                updated_at = UTC_TIMESTAMP()
++          WHERE  deleted = 0
++            AND  (host = @backend OR host LIKE CONCAT(@backend, '#%'));
++
++          UPDATE image_volume_cache_entries
++          SET    host = CONCAT(SUBSTRING_INDEX(host, '#', 1), '#', @pool)
++          WHERE  host = @backend OR host LIKE CONCAT(@backend, '#%');
++
++          COMMIT;
++
++    4. Start the cinder-volume service
+-- 
+2.43.0
+

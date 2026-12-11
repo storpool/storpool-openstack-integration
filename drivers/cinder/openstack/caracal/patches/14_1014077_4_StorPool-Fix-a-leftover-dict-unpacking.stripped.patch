@@ -1,0 +1,101 @@
+From e1dcf2c4e15c2fe1538b567af31d57c2fdee873f Mon Sep 17 00:00:00 2001
+From: Biser Milanov <biser.milanov@storpool.com>
+Date: Fri, 2 Oct 2026 14:52:03 +0300
+Subject: StorPool: Fix a leftover dict unpacking
+
+The new StorPool API implementation introduced in
+I31961219849a35f790f64be497d8a046a87fae38 (and Cinder's switch to it in
+Ieb6be04133e1639b3fa6e3a322604b366e909d81) missed removing one dict
+unpacking. The function from the new API implementation requires the
+regular dictionary without unpacking.
+
+Additionally add a retype unit test that would have caught this in the
+first place.
+
+Change-Id: I9d308a0efdaab0438703fe0e1bbcb1cc06083368
+Signed-off-by: Biser Milanov <biser.milanov@storpool.com>
+---
+ .../unit/volume/drivers/test_storpool.py      | 49 +++++++++++++++++++
+ cinder/volume/drivers/storpool.py             |  2 +-
+ 2 files changed, 50 insertions(+), 1 deletion(-)
+
+diff --git a/cinder/tests/unit/volume/drivers/test_storpool.py b/cinder/tests/unit/volume/drivers/test_storpool.py
+index 2015c734d0..1496c7a8b3 100644
+--- a/cinder/tests/unit/volume/drivers/test_storpool.py
++++ b/cinder/tests/unit/volume/drivers/test_storpool.py
+@@ -145,6 +145,9 @@ class MockAPI(object):
+                 volumes[new_name]['name'] = new_name
+             del volumes[name]
+ 
++        if 'template' in data and data['template']:
++            volumes[name]['template'] = data['template']
++
+     def volume_revert(self, name, data):
+         if name not in volumes:
+             raise storpool_utils.StorPoolAPIError(
+@@ -690,3 +693,49 @@ class StorPoolTestCase(test.TestCase):
+                                'No such volume',
+                                self.driver.revert_to_snapshot, None,
+                                {'id': vol_id}, {'id': snap_id})
++
++    @mock_volume_types
++    def test_volume_retype(self):
++        self.assertVolumeNames([])
++        self.assertDictEqual({}, volumes)
++        self.assertDictEqual({}, snapshots)
++
++        src_type = {'id': fake_constants.VOLUME_TYPE2_ID}
++
++        self.driver.create_volume({
++            'id': fake_constants.VOLUME_ID,
++            'name': fake_constants.VOLUME_NAME,
++            'size': 1,
++            'volume_type': src_type
++        })
++        v = volumes[volumeName(fake_constants.VOLUME_ID)]
++        self.assertEqual(
++            volume_types[fake_constants.VOLUME_TYPE2_ID]['storpool_template'],
++            volumes[volumeName(fake_constants.VOLUME_ID)]['template']
++        )
++
++        volume = {'id': fake_constants.VOLUME_ID}
++        diff = {
++            'encryption': None,
++            'extra_specs': {
++                'storpool_template': [
++                    'ssd',
++                    'nvme'
++                ]
++            }
++        }
++        self.driver.retype(None, volume, None, diff, None)
++        v = volumes[volumeName(fake_constants.VOLUME_ID)]
++        self.assertEqual('nvme', v['template'])
++
++        save_template = self.driver.configuration.storpool_template
++        self.driver.configuration.storpool_template = 'hdd'
++
++        diff['extra_specs']['storpool_template'] = ['nvme', None]
++        self.driver.retype(None, volume, None, diff, None)
++        v = volumes[volumeName(fake_constants.VOLUME_ID)]
++        self.assertEqual(
++            self.driver.configuration.storpool_template, v['template'])
++
++        self.driver.configuration.storpool_template = save_template
++        self.driver.delete_volume({'id': fake_constants.VOLUME_ID})
+diff --git a/cinder/volume/drivers/storpool.py b/cinder/volume/drivers/storpool.py
+index 2dc7bb6bed..9d2dbdd703 100644
+--- a/cinder/volume/drivers/storpool.py
++++ b/cinder/volume/drivers/storpool.py
+@@ -420,7 +420,7 @@ class StorPoolDriver(driver.VolumeDriver):
+             name = storpool_utils.os_to_sp_volume_name(
+                 self._volume_prefix, volume['id'])
+             try:
+-                self._sp_api.volume_update(name, **update)
++                self._sp_api.volume_update(name, update)
+             except storpool_utils.StorPoolAPIError as e:
+                 raise self._backendException(e)
+ 
+-- 
+2.43.0
+

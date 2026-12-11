@@ -1,0 +1,353 @@
+From 69b5f44fccb04a38b3a62b320c971e506709fb66 Mon Sep 17 00:00:00 2001
+From: Biser Milanov <biser.milanov@storpool.com>
+Date: Mon, 16 Nov 2026 14:39:06 +0200
+Subject: StorPool: Remove storage pools
+
+The code of this change was written by the author. The single-pool
+design that it completes was worked out with an AI assistant, which
+also reviewed the change.
+
+Assisted-By: Claude Code (Claude Fable 5.2)
+Change-Id: I00e367fe5d55653fa98b772315eb8129780ca427
+Signed-off-by: Biser Milanov <biser.milanov@storpool.com>
+---
+ cinder/cmd/status.py                          | 38 --------
+ .../unit/volume/drivers/test_storpool.py      | 97 ++-----------------
+ cinder/volume/drivers/storpool.py             | 72 +-------------
+ 3 files changed, 13 insertions(+), 194 deletions(-)
+
+diff --git a/cinder/cmd/status.py b/cinder/cmd/status.py
+index 4ea45f54a0..fdaa23edf8 100644
+--- a/cinder/cmd/status.py
++++ b/cinder/cmd/status.py
+@@ -30,8 +30,6 @@ from cinder import objects
+ from cinder.policy import DEFAULT_POLICY_FILENAME
+ # Need to import service to load config
+ from cinder import service  # noqa
+-from cinder.volume import configuration
+-from cinder.volume.drivers import storpool
+ # We must first register Cinder's objects. Otherwise
+ # we cannot import the volume manager.
+ objects.register_all()
+@@ -267,40 +265,6 @@ class Checks(uc.UpgradeCommands):
+                 'migrations.')
+         return uc.Result(SUCCESS)
+ 
+-    def _get_storpool_backends(self):
+-        storpool_backends = []
+-        if CONF.enabled_backends:
+-            for backend in CONF.enabled_backends:
+-                CONF.register_opts(
+-                    volume_manager.volume_backend_opts, group=backend)
+-                if (CONF[backend]['volume_driver'] ==
+-                        'cinder.volume.drivers.storpool.StorPoolDriver'):
+-                    storpool_backends.append(configuration.Configuration(
+-                        storpool.storpool_opts, config_group=backend))
+-
+-        return storpool_backends
+-
+-    def _check_storpool_backend_runs_in_storage_pool_per_template_mode(self):
+-        backends_in_legacy_mode = []
+-        for backend in self._get_storpool_backends():
+-            if not backend.storpool_single_storage_pool_mode:
+-                backends_in_legacy_mode.append(backend)
+-
+-        if backends_in_legacy_mode:
+-            backend_names = " ".join(
+-                b.config_group for b in backends_in_legacy_mode)
+-            return uc.Result(
+-                WARNING,
+-                "Some StorPool backends run in the old-style "
+-                "storage-pool-per-template mode. Please set "
+-                "storpool_single_storage_pool_mode for these backends to "
+-                "True; this change is a one-way migration. See the release "
+-                "notes for more information. The affected backends: "
+-                + backend_names
+-            )
+-
+-        return uc.Result(SUCCESS)
+-
+     def _check_volume_types_with_storpool_template(self) -> uc.Result:
+         with_storpool_template = []
+         for name, volume_type in db.volume_type_get_all(self.context).items():
+@@ -331,8 +295,6 @@ class Checks(uc.UpgradeCommands):
+         # added in Wallaby
+         ('Use of Nested Quota Driver', _check_nested_quota),
+         # added in 2027.1 Indri
+-        ('StorPool Storage Pool Mode',
+-         _check_storpool_backend_runs_in_storage_pool_per_template_mode),
+         ('StorPool storpool_template Extra Spec Check',
+          _check_volume_types_with_storpool_template),
+     )
+diff --git a/cinder/tests/unit/volume/drivers/test_storpool.py b/cinder/tests/unit/volume/drivers/test_storpool.py
+index e25a78a5a7..99f18e1564 100644
+--- a/cinder/tests/unit/volume/drivers/test_storpool.py
++++ b/cinder/tests/unit/volume/drivers/test_storpool.py
+@@ -323,23 +323,15 @@ class StorPoolTestCase(test.TestCase):
+         stats = self.driver.get_volume_stats(refresh=True)
+         self.assertEqual('StorPool', stats['vendor_name'])
+         self.assertEqual('storpool', stats['storage_protocol'])
+-        self.assertListEqual(['default', 'template_hdd', 'template_ssd'],
+-                             sorted([p['pool_name'] for p in stats['pools']]))
+-        r = re.compile(r'^template_([A-Za-z0-9_]+)$')
+-        for pool in stats['pools']:
+-            self.assertEqual(21, pool['total_capacity_gb'])
+-            self.assertEqual(5, int(pool['free_capacity_gb']))
+-
+-            self.assertTrue(pool['multiattach'])
+-            self.assertFalse(pool['QoS_support'])
+-            self.assertFalse(pool['thick_provisioning_support'])
+-            self.assertTrue(pool['thin_provisioning_support'])
+-
+-            if pool['pool_name'] != 'default':
+-                m = r.match(pool['pool_name'])
+-                self.assertIsNotNone(m)
+-                self.assertIsNotNone(m.group(1))
+-                self.assertEqual(m.group(1), pool['storpool_template'])
++        self.assertEqual(1, len(stats['pools']))
++        self.assertEqual('storpool_test', stats['pools'][0]['pool_name'])
++        pool = stats['pools'][0]
++        self.assertEqual(21, pool['total_capacity_gb'])
++        self.assertEqual(5, int(pool['free_capacity_gb']))
++        self.assertTrue(pool['multiattach'])
++        self.assertFalse(pool['QoS_support'])
++        self.assertFalse(pool['thick_provisioning_support'])
++        self.assertTrue(pool['thin_provisioning_support'])
+ 
+     def assertVolumeNames(self, names):
+         self.assertListEqual(sorted([volumeName(n) for n in names]),
+@@ -712,77 +704,6 @@ class StorPoolTestCase(test.TestCase):
+         self.assertDictEqual({}, volumes)
+         self.assertDictEqual({}, snapshots)
+ 
+-    @ddt.data(
+-        ('nvme', {'id': fake_constants.VOLUME_TYPE_ID}),
+-        ('ssd', {'id': fake_constants.VOLUME_TYPE2_ID}),
+-        ('hdd', {'id': fake_constants.VOLUME_TYPE3_ID}),
+-    )
+-    @ddt.unpack
+-    @mock_volume_types
+-    def test_get_pool(self, template, volume_type):
+-        self.assertVolumeNames([])
+-        self.assertDictEqual({}, volumes)
+-        self.assertDictEqual({}, snapshots)
+-
+-        self.driver.create_volume({
+-            'id': fake_constants.VOLUME_ID,
+-            'name': fake_constants.VOLUME_NAME,
+-            'size': 1,
+-            'volume_type': {
+-                'id': volume_type['id']
+-            }
+-        })
+-        self.assertVolumeNames((fake_constants.VOLUME_ID,))
+-        v = volumes[volumeName(fake_constants.VOLUME_ID)]
+-        self.assertNotIn(v, 'replication')
+-        self.assertEqual(template, v['template'])
+-
+-        self.assertEqual(f"template_{template}",
+-                         self.driver.get_pool({
+-                             'id': fake_constants.VOLUME_ID,
+-                             'volume_type': volume_type
+-                         }))
+-
+-        self.driver.delete_volume({'id': fake_constants.VOLUME_ID})
+-
+-    @mock_volume_types
+-    def test_get_pool_no_extra_spec(self):
+-        # No storpool:qos_class in the type extra specs, default to config
+-        save_qos = \
+-            volume_types[fake_constants.VOLUME_TYPE_ID]['storpool:qos_class']
+-        del volume_types[fake_constants.VOLUME_TYPE_ID]['storpool:qos_class']
+-        save_default_qos = self.driver.configuration.storpool_qos_class
+-        self.driver.configuration.storpool_qos_class = 'tier99'
+-
+-        self.assertVolumeNames([])
+-        self.assertDictEqual({}, volumes)
+-        self.assertDictEqual({}, snapshots)
+-
+-        self.driver.create_volume({
+-            'id': fake_constants.VOLUME_ID,
+-            'name': fake_constants.VOLUME_NAME,
+-            'size': 1,
+-            'volume_type': {
+-                'id': fake_constants.VOLUME_TYPE_ID
+-            }
+-        })
+-        self.assertVolumeNames((fake_constants.VOLUME_ID,))
+-        v = volumes[volumeName(fake_constants.VOLUME_ID)]
+-        self.assertNotIn(v, 'replication')
+-        self.assertEqual(tier_to_template['tier99'], v['template'])
+-
+-        self.assertEqual('template_' + tier_to_template['tier99'],
+-                         self.driver.get_pool({
+-                             'id': fake_constants.VOLUME_ID,
+-                             'volume_type': {
+-                                 'id': fake_constants.VOLUME_TYPE_ID}
+-                         }))
+-
+-        volume_types[fake_constants.VOLUME_TYPE_ID]['storpool:qos_class'] = \
+-            save_qos
+-        self.driver.configuration.storpool_qos_class = save_default_qos
+-        self.driver.delete_volume({'id': fake_constants.VOLUME_ID})
+-
+     @mock_volume_types
+     def test_volume_revert(self):
+         vol_id = 'rev1'
+diff --git a/cinder/volume/drivers/storpool.py b/cinder/volume/drivers/storpool.py
+index 552b0d6865..7caa2a4316 100644
+--- a/cinder/volume/drivers/storpool.py
++++ b/cinder/volume/drivers/storpool.py
+@@ -20,7 +20,6 @@ import platform
+ from os_brick.initiator import storpool_utils
+ from oslo_config import cfg
+ from oslo_log import log as logging
+-from oslo_log import versionutils
+ from oslo_utils import units
+ 
+ from cinder.common import constants
+@@ -45,15 +44,6 @@ storpool_opts = [
+                help='The default StorPool chain replication value.  '
+                     'Used for calculating the apparent free space reported in '
+                     'the stats.'),
+-    cfg.BoolOpt('storpool_single_storage_pool_mode',
+-                default=False,
+-                help='See upgrade notes. Run in the new, single-storage-pool '
+-                     'mode. Old '
+-                     '<host>@<backend>#template_<name> storage '
+-                     'pools are replaced with a single '
+-                     '<host>@<backend>#<volume_backend_name or "storpool">. '
+-                     'This change is a one-way migration. See the release '
+-                     'notes for more information.'),
+ ]
+ 
+ CONF = cfg.CONF
+@@ -109,9 +99,10 @@ class StorPoolDriver(driver.VolumeDriver):
+                   storpool_qos_class option
+                   Deprecate the storpool_template option
+         2.5.0   - Remove the storpool_template option
++        2.6.0   - Remove the storage-pool-per-template functionality
+     """
+ 
+-    VERSION = '2.5.0'
++    VERSION = '2.6.0'
+     CI_WIKI_NAME = 'StorPool_distributed_storage_CI'
+ 
+     def __init__(self, *args, **kwargs):
+@@ -143,21 +134,6 @@ class StorPoolDriver(driver.VolumeDriver):
+             return self.configuration.storpool_qos_class
+         return None
+ 
+-    def _template_from_storpool_volume(self, volume):
+-        storpool_volume_name = storpool_utils.os_to_sp_volume_name(
+-            self._volume_prefix, volume['id'])
+-        storpool_volume = self._sp_api.volume(storpool_volume_name)[0]
+-        return storpool_volume['templateName']
+-
+-    def get_pool(self, volume):
+-        if self.configuration.storpool_single_storage_pool_mode:
+-            return None
+-        template = self._template_from_storpool_volume(volume)
+-        if not template:
+-            return 'default'
+-        else:
+-            return 'template_' + template
+-
+     def create_volume(self, volume):
+         size = int(volume['size']) * units.Gi
+         name = storpool_utils.os_to_sp_volume_name(
+@@ -308,7 +284,6 @@ class StorPoolDriver(driver.VolumeDriver):
+     def _update_volume_stats(self):
+         try:
+             dl = self._sp_api.disks_list()
+-            templates = self._sp_api.volume_templates_list()
+         except storpool_utils.StorPoolAPIError as e:
+             raise self._backendException(e)
+         total = 0
+@@ -336,14 +311,9 @@ class StorPoolDriver(driver.VolumeDriver):
+             'thin_provisioning_support': True,
+         }
+ 
+-        pools = [dict(space, pool_name='default')]
++        pools = [dict(space, pool_name=self._backend_name())]
+ 
+-        pools += [dict(space,
+-                       pool_name='template_' + t['name'],
+-                       storpool_template=t['name']
+-                       ) for t in templates]
+-
+-        stats = {
++        self._stats = {
+             # Basic driver properties
+             'volume_backend_name': self._backend_name(),
+             'vendor_name': 'StorPool',
+@@ -356,16 +326,6 @@ class StorPoolDriver(driver.VolumeDriver):
+             'pools': pools
+         }
+ 
+-        if self.configuration.storpool_single_storage_pool_mode:
+-            pool = stats['pools'][0]
+-            pool['pool_name'] = self._backend_name()
+-            pool['storpool_template'] = pool.get('storpool_template', [])
+-            for template in templates:
+-                pool['storpool_template'].append(template['name'])
+-            stats['pools'] = [pool]
+-
+-        self._stats = stats
+-
+     def extend_volume(self, volume, new_size):
+         size = int(new_size) * units.Gi
+         name = storpool_utils.os_to_sp_volume_name(
+@@ -494,24 +454,18 @@ class StorPoolDriver(driver.VolumeDriver):
+             raise self._backendException(e)
+ 
+     def do_setup(self, context):
+-        backend = self.configuration.config_group
+         new_host = f"{self.host}#{self._backend_name()}"
+-        has_new_pools = False
+ 
+         volumes_model_update = []
+         for volume in self.db.volume_get_all_by_host(context, self.host):
+             if volume.host != new_host:
+                 volumes_model_update.append(
+                     {'id': volume.id, 'host': new_host})
+-            else:
+-                has_new_pools = True
+ 
+         groups_model_update = []
+         for grp in self.db.group_get_all(context, filters={'host': self.host}):
+             if grp.host != new_host:
+                 groups_model_update.append({'id': grp.id, 'host': new_host})
+-            else:
+-                has_new_pools = True
+ 
+         old_hosts = {}
+         for ivc in self.db.image_volume_cache_get_all(context):
+@@ -519,24 +473,6 @@ class StorPoolDriver(driver.VolumeDriver):
+                     ivc.host.startswith(self.host + '#')):
+                 if ivc.host != new_host:
+                     old_hosts[ivc.host] = ""
+-                else:
+-                    has_new_pools = True
+-
+-        if not self.configuration.storpool_single_storage_pool_mode:
+-            if has_new_pools:
+-                raise exception.VolumeDriverException(
+-                    "Reverting to the old-style storage-pool-per-template "
+-                    "mode is not permitted. Please set this backend's "
+-                    "storpool_single_storage_pool_mode to True.")
+-            else:
+-                msg = (f"Backend {backend} is running in the old-style "
+-                       "storage-pool-per-template mode which is deprecated. "
+-                       "Please set this backend's "
+-                       "storpool_single_storage_pool_mode to True; this "
+-                       "change is a one-way migration. See the release "
+-                       "notes for more information.")
+-                versionutils.report_deprecated_feature(LOG, msg)
+-                return
+ 
+         self.db.volumes_update(context, volumes_model_update)
+         for group in groups_model_update:
+-- 
+2.43.0
+

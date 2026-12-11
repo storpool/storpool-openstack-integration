@@ -1,0 +1,333 @@
+From b8add96e4e750322699e9752085fa78743ccbbe2 Mon Sep 17 00:00:00 2001
+From: Biser Milanov <biser.milanov@storpool.com>
+Date: Thu, 8 Jan 2026 16:55:49 +0200
+Subject: StorPool: Do not use the option 'storpool_replication' when creating
+ or retyping volumes
+
+This is a legacy option that has been deprecated for specifying volume
+replication for a very long time.
+
+The release note was drafted with the help of an AI assistant; the code
+change was written without it.
+
+Assisted-By: Claude Code (Claude Fable 5.2)
+Change-Id: I45d32892e7712cb3bb4e52cf4547691505b01d01
+Signed-off-by: Biser Milanov <biser.milanov@storpool.com>
+---
+ .../unit/volume/drivers/test_storpool.py      | 130 +++++++++++-------
+ cinder/volume/drivers/storpool.py             |  26 ++--
+ 2 files changed, 94 insertions(+), 62 deletions(-)
+
+diff --git a/cinder/tests/unit/volume/drivers/test_storpool.py b/cinder/tests/unit/volume/drivers/test_storpool.py
+index 1496c7a8b3..b19ee55de6 100644
+--- a/cinder/tests/unit/volume/drivers/test_storpool.py
++++ b/cinder/tests/unit/volume/drivers/test_storpool.py
+@@ -29,9 +29,10 @@ from cinder.tests.unit import test
+ from cinder.volume import configuration as conf
+ from cinder.volume.drivers import storpool as driver
+ 
++DEFAULT_STORPOOL_TEMPLATE = 'default'
+ 
+ volume_types = {
+-    fake_constants.VOLUME_TYPE_ID: {},
++    fake_constants.VOLUME_TYPE_ID: {'storpool_template': 'nvme'},
+     fake_constants.VOLUME_TYPE2_ID: {'storpool_template': 'ssd'},
+     fake_constants.VOLUME_TYPE3_ID: {'storpool_template': 'hdd'}
+ }
+@@ -199,7 +200,7 @@ class StorPoolTestCase(test.TestCase):
+ 
+         self.cfg = mock.Mock(spec=conf.Configuration)
+         self.cfg.volume_backend_name = 'storpool_test'
+-        self.cfg.storpool_template = None
++        self.cfg.storpool_template = DEFAULT_STORPOOL_TEMPLATE
+         self.cfg.storpool_replication = 3
+ 
+         mock_exec = mock.Mock()
+@@ -309,8 +310,8 @@ class StorPoolTestCase(test.TestCase):
+         self.assertVolumeNames(('1',))
+         v = volumes[volumeName('1')]
+         self.assertEqual(1 * units.Gi, v['size'])
+-        self.assertIsNone(v['template'])
+-        self.assertEqual(3, v['replication'])
++        self.assertEqual('nvme', v['template'])
++        self.assertNotIn('replication', v.keys())
+ 
+         caught = False
+         try:
+@@ -331,8 +332,8 @@ class StorPoolTestCase(test.TestCase):
+         self.assertVolumeNames(('1',))
+         v = volumes[volumeName('1')]
+         self.assertEqual(2 * units.Gi, v['size'])
+-        self.assertIsNone(v['template'])
+-        self.assertEqual(3, v['replication'])
++        self.assertEqual('nvme', v['template'])
++        self.assertNotIn('replication', v.keys())
+ 
+         self.driver.create_volume({'id': '2', 'name': 'v2', 'size': 3,
+                                    'volume_type':
+@@ -340,8 +341,8 @@ class StorPoolTestCase(test.TestCase):
+         self.assertVolumeNames(('1', '2'))
+         v = volumes[volumeName('2')]
+         self.assertEqual(3 * units.Gi, v['size'])
+-        self.assertIsNone(v['template'])
+-        self.assertEqual(3, v['replication'])
++        self.assertEqual('nvme', v['template'])
++        self.assertNotIn('replication', v.keys())
+ 
+         self.driver.create_volume(
+             {'id': '3', 'name': 'v2', 'size': 4,
+@@ -361,13 +362,40 @@ class StorPoolTestCase(test.TestCase):
+         self.assertEqual('hdd', v['template'])
+         self.assertNotIn('replication', v.keys())
+ 
++        # No storpool_template in volume type
++        save_template = \
++            volume_types[fake_constants.VOLUME_TYPE_ID]['storpool_template']
++        del volume_types[fake_constants.VOLUME_TYPE_ID]['storpool_template']
++        self.driver.create_volume(
++            {'id': '5', 'name': 'v5', 'size': 6,
++             'volume_type': {'id': fake_constants.VOLUME_TYPE_ID}})
++        self.assertVolumeNames(('1', '2', '3', '4', '5'))
++        v = volumes[volumeName('5')]
++        self.assertEqual(6 * units.Gi, v['size'])
++        self.assertEqual('default', v['template'])
++        self.assertNotIn('replication', v.keys())
++
++        # No storpool_template in volume type and volume
++        save_default_template = self.driver.configuration.storpool_template
++        self.driver.configuration.storpool_template = None
++        self.assertRaisesRegex(
++            exception.VolumeBackendAPIException,
++            'Cannot create a volume without a configured StorPool template.',
++            self.driver.create_volume,
++            {'id': '6', 'name': 'v6', 'size': 7,
++             'volume_type': {'id': fake_constants.VOLUME_TYPE_ID}})
++
++        self.driver.configuration.storpool_template = save_default_template
++        volume_types[fake_constants.VOLUME_TYPE_ID]['storpool_template'] = \
++            save_template
++
+         # Make sure the dictionary is not corrupted somehow...
+         v = volumes[volumeName('1')]
+         self.assertEqual(2 * units.Gi, v['size'])
+-        self.assertIsNone(v['template'])
+-        self.assertEqual(3, v['replication'])
++        self.assertEqual('nvme', v['template'])
++        self.assertNotIn('replication', v.keys())
+ 
+-        for vid in ('1', '2', '3', '4'):
++        for vid in ('1', '2', '3', '4', '5'):
+             self.driver.delete_volume({'id': vid})
+         self.assertVolumeNames([])
+         self.assertDictEqual({}, volumes)
+@@ -433,7 +461,13 @@ class StorPoolTestCase(test.TestCase):
+         self.driver.extend_volume({'id': '1'}, 2)
+         self.assertEqual(2 * units.Gi, volumes[volumeName('1')]['size'])
+ 
+-        with mock.patch.object(self.driver, 'db', new=MockVolumeDB()):
++        vtype1 = {'id': fake_constants.VOLUME_TYPE_ID}
++        vtype1.update(volume_types[fake_constants.VOLUME_TYPE_ID])
++        vtype2 = {'id': fake_constants.VOLUME_TYPE_ID}
++        vtype2.update(volume_types[fake_constants.VOLUME_TYPE_ID])
++        vtypes = {1: vtype1, 2: vtype2}
++
++        with mock.patch.object(self.driver, 'db', new=MockVolumeDB(vtypes)):
+             self.driver.create_cloned_volume(
+                 {
+                     'id': '2',
+@@ -534,39 +568,12 @@ class StorPoolTestCase(test.TestCase):
+         self.assertEqual(21, pool['total_capacity_gb'])
+         self.assertEqual(5, int(pool['free_capacity_gb']))
+ 
+-        self.driver.create_volume(
+-            {'id': 'cfgrepl1', 'name': 'v1', 'size': 1,
+-             'volume_type': {'id': fake_constants.VOLUME_TYPE_ID}})
+-        self.assertVolumeNames(('cfgrepl1',))
+-        v = volumes[volumeName('cfgrepl1')]
+-        self.assertEqual(3, v['replication'])
+-        self.assertIsNone(v['template'])
+-        self.driver.delete_volume({'id': 'cfgrepl1'})
+-
+         self.driver.configuration.storpool_replication = 2
+         stats = self.driver.get_volume_stats(refresh=True)
+         pool = stats['pools'][0]
+         self.assertEqual(21, pool['total_capacity_gb'])
+         self.assertEqual(8, int(pool['free_capacity_gb']))
+ 
+-        self.driver.create_volume(
+-            {'id': 'cfgrepl2', 'name': 'v1', 'size': 1,
+-             'volume_type': {'id': fake_constants.VOLUME_TYPE_ID}})
+-        self.assertVolumeNames(('cfgrepl2',))
+-        v = volumes[volumeName('cfgrepl2')]
+-        self.assertEqual(2, v['replication'])
+-        self.assertIsNone(v['template'])
+-        self.driver.delete_volume({'id': 'cfgrepl2'})
+-
+-        self.driver.create_volume(
+-            {'id': 'cfgrepl3', 'name': 'v1', 'size': 1,
+-             'volume_type': {'id': fake_constants.VOLUME_TYPE2_ID}})
+-        self.assertVolumeNames(('cfgrepl3',))
+-        v = volumes[volumeName('cfgrepl3')]
+-        self.assertNotIn('replication', v)
+-        self.assertEqual('ssd', v['template'])
+-        self.driver.delete_volume({'id': 'cfgrepl3'})
+-
+         self.driver.configuration.storpool_replication = save_repl
+ 
+         self.assertVolumeNames([])
+@@ -579,17 +586,13 @@ class StorPoolTestCase(test.TestCase):
+         self.assertDictEqual({}, volumes)
+         self.assertDictEqual({}, snapshots)
+ 
+-        save_template = self.driver.configuration.storpool_template
+-
+-        self.driver.configuration.storpool_template = None
+-
+         self.driver.create_volume(
+             {'id': 'cfgtempl1', 'name': 'v1', 'size': 1,
+              'volume_type': {'id': fake_constants.VOLUME_TYPE_ID}})
+         self.assertVolumeNames(('cfgtempl1',))
+         v = volumes[volumeName('cfgtempl1')]
+-        self.assertEqual(3, v['replication'])
+-        self.assertIsNone(v['template'])
++        self.assertNotIn('replication', v)
++        self.assertEqual('nvme', v['template'])
+         self.driver.delete_volume({'id': 'cfgtempl1'})
+ 
+         self.driver.create_volume(
+@@ -601,7 +604,12 @@ class StorPoolTestCase(test.TestCase):
+         self.assertEqual('ssd', v['template'])
+         self.driver.delete_volume({'id': 'cfgtempl2'})
+ 
++        save_template = self.driver.configuration.storpool_template
++
+         self.driver.configuration.storpool_template = 'hdd'
++        save_volume_template = \
++            volume_types[fake_constants.VOLUME_TYPE_ID]['storpool_template']
++        del volume_types[fake_constants.VOLUME_TYPE_ID]['storpool_template']
+ 
+         self.driver.create_volume(
+             {'id': 'cfgtempl3', 'name': 'v1', 'size': 1,
+@@ -611,6 +619,8 @@ class StorPoolTestCase(test.TestCase):
+         self.assertNotIn('replication', v)
+         self.assertEqual('hdd', v['template'])
+         self.driver.delete_volume({'id': 'cfgtempl3'})
++        volume_types[fake_constants.VOLUME_TYPE_ID]['storpool_template'] = \
++            save_volume_template
+ 
+         self.driver.create_volume(
+             {'id': 'cfgtempl4', 'name': 'v1', 'size': 1,
+@@ -628,11 +638,7 @@ class StorPoolTestCase(test.TestCase):
+         self.assertDictEqual({}, snapshots)
+ 
+     @ddt.data(
+-        # No volume type at all: 'default'
+-        ('default', None),
+-        # No storpool_template in the type extra specs: 'default'
+-        ('default', {'id': fake_constants.VOLUME_TYPE_ID}),
+-        # An actual template specified: 'template_*'
++        ('template_nvme', {'id': fake_constants.VOLUME_TYPE_ID}),
+         ('template_ssd', {'id': fake_constants.VOLUME_TYPE2_ID}),
+         ('template_hdd', {'id': fake_constants.VOLUME_TYPE3_ID}),
+     )
+@@ -644,6 +650,30 @@ class StorPoolTestCase(test.TestCase):
+                              'volume_type': volume_type
+                          }))
+ 
++    @mock_volume_types
++    def test_get_pool_no_extra_spec(self):
++        # No storpool_template in the type extra specs, default to config
++        save_template = \
++            volume_types[fake_constants.VOLUME_TYPE_ID]['storpool_template']
++        del volume_types[fake_constants.VOLUME_TYPE_ID]['storpool_template']
++        self.assertEqual('template_default',
++                         self.driver.get_pool({
++                             'volume_type': {
++                                 'id': fake_constants.VOLUME_TYPE_ID}
++                         }))
++
++        save_default_template = self.driver.configuration.storpool_template
++        self.driver.configuration.storpool_template = None
++        self.assertEqual('default',
++                         self.driver.get_pool({
++                             'volume_type': {
++                                 'id': fake_constants.VOLUME_TYPE_ID}
++                         }))
++
++        self.driver.configuration.storpool_template = save_default_template
++        volume_types[fake_constants.VOLUME_TYPE_ID]['storpool_template'] = \
++            save_template
++
+     @mock_volume_types
+     def test_volume_revert(self):
+         vol_id = 'rev1'
+diff --git a/cinder/volume/drivers/storpool.py b/cinder/volume/drivers/storpool.py
+index 9d2dbdd703..e4fcc79652 100644
+--- a/cinder/volume/drivers/storpool.py
++++ b/cinder/volume/drivers/storpool.py
+@@ -42,9 +42,8 @@ storpool_opts = [
+     cfg.IntOpt('storpool_replication',
+                default=3,
+                help='The default StorPool chain replication value.  '
+-                    'Used when creating a volume with no specified type if '
+-                    'storpool_template is not set.  Also used for calculating '
+-                    'the apparent free space reported in the stats.'),
++                    'Used for calculating the apparent free space reported in '
++                    'the stats.'),
+ ]
+ 
+ CONF = cfg.CONF
+@@ -89,10 +88,11 @@ class StorPoolDriver(driver.VolumeDriver):
+         2.1.0   - Use the new API client in os-brick to communicate with the
+                   StorPool API instead of packages `storpool` and
+                   `storpool.spopenstack`
+-
++        2.2.0   - Do not use the option 'storpool_replication' when creating or
++                  retyping volumes.
+     """
+ 
+-    VERSION = '2.1.0'
++    VERSION = '2.2.0'
+     CI_WIKI_NAME = 'StorPool_distributed_storage_CI'
+ 
+     def __init__(self, *args, **kwargs):
+@@ -134,11 +134,12 @@ class StorPoolDriver(driver.VolumeDriver):
+         template = self._template_from_volume(volume)
+ 
+         create_request = {'name': name, 'size': size}
+-        if template is not None:
+-            create_request['template'] = template
+-        else:
+-            create_request['replication'] = \
+-                self.configuration.storpool_replication
++        if not template:
++            raise self._backendException(
++                "Cannot create a volume without a configured StorPool "
++                "template.")
++
++        create_request['template'] = template
+ 
+         try:
+             self._sp_api.volume_create(create_request)
+@@ -395,7 +396,6 @@ class StorPoolDriver(driver.VolumeDriver):
+             return False
+ 
+         templ = self.configuration.storpool_template
+-        repl = self.configuration.storpool_replication
+         if diff['extra_specs']:
+             # Check for the StorPool extra specs. We intentionally ignore any
+             # other extra_specs because the cinder scheduler should not even
+@@ -414,7 +414,9 @@ class StorPoolDriver(driver.VolumeDriver):
+                     elif templ is not None:
+                         update['template'] = templ
+                     else:
+-                        update['replication'] = repl
++                        raise self._backendException(
++                            "Cannot retype a volume to a type that is missing"
++                            " a configured StorPool template.")
+ 
+         if update:
+             name = storpool_utils.os_to_sp_volume_name(
+-- 
+2.43.0
+
